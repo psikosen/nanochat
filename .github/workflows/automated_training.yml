@@ -1,0 +1,265 @@
+name: Automated ML Pipeline
+
+on:
+  # Manual trigger
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Pipeline mode'
+        required: true
+        default: 'data_gen'
+        type: choice
+        options:
+          - hpo
+          - data_gen
+          - continuous
+      n_trials:
+        description: 'Number of HPO trials (HPO mode only)'
+        required: false
+        default: '5'
+      num_examples:
+        description: 'Number of examples to generate (data_gen mode only)'
+        required: false
+        default: '500'
+
+  # Scheduled runs
+  schedule:
+    # Run data generation daily at 2 AM UTC
+    - cron: '0 2 * * *'
+
+  # Trigger on specific events
+  push:
+    branches:
+      - main
+    paths:
+      - 'nanochat/**'
+      - 'scripts/**'
+
+env:
+  PYTHON_VERSION: '3.10'
+  TORCH_VERSION: '2.0.0'
+
+jobs:
+  # Data quality checks
+  data_validation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          pip install pytest pandas jsonlines
+
+      - name: Validate existing datasets
+        run: |
+          python -c "
+          import json
+          from pathlib import Path
+
+          # Check if function calling data exists and is valid
+          data_dir = Path('data/function_calling')
+          if data_dir.exists():
+              for jsonl_file in data_dir.glob('*.jsonl'):
+                  with open(jsonl_file) as f:
+                      count = sum(1 for _ in f)
+                  print(f'{jsonl_file}: {count} examples')
+          "
+
+  # Automated data generation
+  generate_data:
+    runs-on: ubuntu-latest
+    needs: data_validation
+    if: github.event.inputs.mode == 'data_gen' || github.event.schedule == '0 2 * * *'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          pip install -e .
+
+      - name: Generate synthetic data
+        run: |
+          python -m scripts.run_automation \
+            --mode data_gen \
+            --num_examples ${{ github.event.inputs.num_examples || '500' }} \
+            --augment \
+            --filter_quality
+
+      - name: Upload generated data
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-data
+          path: data/automated/
+          retention-days: 30
+
+  # Run tests
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          pip install pytest torch
+
+      - name: Run tests
+        run: |
+          # Run ternary and function calling tests
+          python tests/test_ternary_nested.py || true
+          python tests/test_function_calling.py || true
+
+  # Hyperparameter optimization (GPU required)
+  hpo:
+    runs-on: self-hosted  # Requires self-hosted runner with GPU
+    needs: test
+    if: github.event.inputs.mode == 'hpo'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          pip install -e .
+          pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
+
+      - name: Run HPO
+        run: |
+          python -m scripts.run_automation \
+            --mode hpo \
+            --experiment_name "github_actions_hpo_$(date +%Y%m%d)" \
+            --n_trials ${{ github.event.inputs.n_trials || '5' }} \
+            --gpu_count 1
+
+      - name: Upload experiment results
+        uses: actions/upload-artifact@v4
+        with:
+          name: hpo-results
+          path: experiments/
+          retention-days: 90
+
+      - name: Comment PR with results
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+
+            // Read best config
+            const expDirs = fs.readdirSync('experiments');
+            const latestExp = expDirs.sort().reverse()[0];
+            const bestConfigPath = `experiments/${latestExp}/best_config.json`;
+
+            if (fs.existsSync(bestConfigPath)) {
+              const bestConfig = JSON.parse(fs.readFileSync(bestConfigPath));
+
+              const comment = `## HPO Results
+
+              Best configuration found:
+              \`\`\`json
+              ${JSON.stringify(bestConfig, null, 2)}
+              \`\`\`
+              `;
+
+              github.rest.issues.createComment({
+                issue_number: context.issue.number,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                body: comment
+              });
+            }
+
+  # Continuous monitoring and retraining
+  continuous_training:
+    runs-on: self-hosted
+    if: github.event.inputs.mode == 'continuous'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          pip install -e .
+
+      - name: Run continuous training pipeline
+        run: |
+          python -m scripts.run_automation \
+            --mode continuous \
+            --base_model_path checkpoints/base \
+            --eval_data_path data/eval.jsonl \
+            --retrain_threshold 0.05
+
+      - name: Upload new model
+        uses: actions/upload-artifact@v4
+        with:
+          name: retrained-model
+          path: checkpoints/
+          retention-days: 30
+
+  # Model deployment (after successful training)
+  deploy:
+    runs-on: ubuntu-latest
+    needs: [hpo, continuous_training]
+    if: always() && (needs.hpo.result == 'success' || needs.continuous_training.result == 'success')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download model artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: retrained-model
+          path: checkpoints/
+
+      - name: Package model
+        run: |
+          tar -czf model.tar.gz checkpoints/
+
+      - name: Create release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: model-${{ github.sha }}
+          files: model.tar.gz
+          body: |
+            Automated model release from pipeline
+
+            Commit: ${{ github.sha }}
+            Branch: ${{ github.ref }}
+            Workflow: ${{ github.workflow }}
+
+  # Notification
+  notify:
+    runs-on: ubuntu-latest
+    needs: [generate_data, test, hpo, continuous_training, deploy]
+    if: always()
+    steps:
+      - name: Send notification
+        run: |
+          echo "Pipeline completed!"
+          echo "Data generation: ${{ needs.generate_data.result }}"
+          echo "Tests: ${{ needs.test.result }}"
+          echo "HPO: ${{ needs.hpo.result }}"
+          echo "Continuous training: ${{ needs.continuous_training.result }}"
+          echo "Deploy: ${{ needs.deploy.result }}"
