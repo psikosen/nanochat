@@ -1,0 +1,131 @@
+name: Model Performance Monitoring
+
+on:
+  # Run monitoring checks every 6 hours
+  schedule:
+    - cron: '0 */6 * * *'
+
+  # Manual trigger
+  workflow_dispatch:
+
+jobs:
+  monitor_performance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: |
+          pip install -e .
+          pip install pandas matplotlib seaborn
+
+      - name: Check model performance
+        id: check
+        run: |
+          python -c "
+          import json
+          from pathlib import Path
+          from nanochat.pipeline_automation import ContinuousTrainingPipeline, ExperimentTracker, AutomatedDataGenerator
+
+          # Set up pipeline components
+          tracker = ExperimentTracker('experiments')
+          data_gen = AutomatedDataGenerator()
+
+          pipeline = ContinuousTrainingPipeline(
+              base_model_path='checkpoints/base',
+              data_generator=data_gen,
+              tracker=tracker,
+              retrain_threshold=0.05,
+          )
+
+          # Monitor performance (mock for now)
+          metrics = pipeline.monitor_performance(
+              model_path='checkpoints/base',
+              eval_data_path='data/eval.jsonl',
+          )
+
+          # Save metrics
+          with open('current_metrics.json', 'w') as f:
+              json.dump(metrics, f, indent=2)
+
+          # Check if retraining needed
+          needs_retrain = pipeline.should_retrain(metrics)
+
+          print(f'NEEDS_RETRAIN={str(needs_retrain).lower()}')
+          print(f'::set-output name=needs_retrain::{str(needs_retrain).lower()}')
+          "
+
+      - name: Upload metrics
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-metrics-${{ github.run_number }}
+          path: current_metrics.json
+          retention-days: 90
+
+      - name: Create performance report
+        run: |
+          python -c "
+          import json
+          import matplotlib.pyplot as plt
+          from pathlib import Path
+
+          # Load current metrics
+          with open('current_metrics.json') as f:
+              metrics = json.load(f)
+
+          # Create simple report
+          report = f'''# Model Performance Report
+
+          **Date**: $(date)
+          **Run**: #{os.environ['GITHUB_RUN_NUMBER']}
+
+          ## Current Metrics
+
+          - **Loss**: {metrics.get('loss', 'N/A')}
+          - **Perplexity**: {metrics.get('perplexity', 'N/A')}
+          - **Accuracy**: {metrics.get('accuracy', 'N/A')}
+
+          ## Status
+
+          Retraining needed: {os.environ.get('NEEDS_RETRAIN', 'unknown')}
+          '''
+
+          with open('performance_report.md', 'w') as f:
+              f.write(report)
+          "
+
+      - name: Trigger retraining if needed
+        if: steps.check.outputs.needs_retrain == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'automated_training.yml',
+              ref: 'main',
+              inputs: {
+                mode: 'continuous'
+              }
+            })
+
+      - name: Create issue if performance degraded
+        if: steps.check.outputs.needs_retrain == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const report = fs.readFileSync('performance_report.md', 'utf8');
+
+            github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: '⚠️ Model Performance Degradation Detected',
+              body: report + '\n\nAutomatic retraining has been triggered.',
+              labels: ['automated', 'performance', 'monitoring']
+            })
